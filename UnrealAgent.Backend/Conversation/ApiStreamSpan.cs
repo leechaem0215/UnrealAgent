@@ -21,6 +21,9 @@ public sealed class ApiStreamSpan
     {
         /// <summary>응답/사고가 잘려서 이어서 생성해야 합니다. 도구 실행 없이 다음 API 호출로 이어갑니다.</summary>
         public sealed record Continue(AssistantSpan CompletedSpan) : Result;
+        
+        /// <summary>도구 실행이 필요합니다. 실행 후 다음 API 호출을 계속합니다.</summary>
+        public sealed record ExecuteTools(AssistantSpan CompletedSpan, IReadOnlyList<Block.ToolUse> ToolCalls) : Result;
 
         /// <summary>대화가 완료되었습니다.</summary>
         public sealed record EndSpan(AssistantSpan CompletedSpan) : Result;
@@ -32,6 +35,9 @@ public sealed class ApiStreamSpan
         public sealed record Text : ActiveBlock; // 텍스트 응답 블록
 
         public sealed record Thinking : ActiveBlock; // 사고 과정 블록
+        
+        /// <summary>도구 호출 블록입니다.</summary>
+        public sealed record ToolUse(string Id, string Name) : ActiveBlock;
     }
     
     // ────── 스트리밍 중 상태 ──────
@@ -41,6 +47,9 @@ public sealed class ApiStreamSpan
     /// 모든 메시지를 다 기록해야함 (에이전트랑 대화하기 위해)
     private readonly StringBuilder TextBuffer = new(); // 텍스트 델타를 누적하는 버퍼
     private readonly StringBuilder ThinkingBuffer = new(); // 사고 과정 델타를 누적하는 버퍼
+    
+    /// <summary>도구 입력 JSON 델타를 누적하는 버퍼입니다.</summary>
+    private readonly StringBuilder ToolJsonBuffer = new();
     
     private string? ThinkingSignature; // 사고 블록의 서명 (사고 델타 이후 별도 델타로 도착)
     
@@ -65,7 +74,6 @@ public sealed class ApiStreamSpan
         // 1. 콘텐츠 블록 시작 - text / thinking 블록이 새로 열림 (컨텐츠 블록이 뭐냐)
         if (Event.TryPickContentBlockStart(out RawContentBlockStartEvent? StartEvt))
             return ProcessBlockStart(StartEvt);
-        
         
         // 2. 콘텐츠 블록 델타 - 텍스트 조각이 스트리밍으로 도착
         if (Event.TryPickContentBlockDelta(out RawContentBlockDeltaEvent? DeltaEvt))
@@ -109,6 +117,8 @@ public sealed class ApiStreamSpan
             CurrentBlock = new ActiveBlock.Text();
         else if (StartEvt.ContentBlock.TryPickThinking(out _))
             CurrentBlock = new ActiveBlock.Thinking(); // ActiveBlock은? 그냥 래핑 해놓은것 진행중인 블록이 뭔지 알기 위함
+        else if (StartEvt.ContentBlock.TryPickToolUse(out ToolUseBlock? ToolUse))
+            CurrentBlock = new ActiveBlock.ToolUse(ToolUse.ID, ToolUse.Name);
 
         return null;
     }
@@ -136,7 +146,11 @@ public sealed class ApiStreamSpan
             case ActiveBlock.Thinking when DeltaEvt.Delta.TryPickSignature(out SignatureDelta? SigDelta):
                 ThinkingSignature = SigDelta.Signature;
                 return null;
-            
+                       
+            case ActiveBlock.ToolUse when DeltaEvt.Delta.TryPickInputJson(out InputJsonDelta? JsonDelta):
+                ToolJsonBuffer.Append(JsonDelta.PartialJson);
+                return null;
+
             default:
                 return null;
         }
@@ -149,7 +163,6 @@ public sealed class ApiStreamSpan
     /// </summary>
     private ChatEvent? ProcessBlockStop()
     {
-        // 어떤 블록 처리하는지 알려줌 : CurrentBlock
         switch (CurrentBlock)
         {
             case ActiveBlock.Text:
@@ -174,6 +187,15 @@ public sealed class ApiStreamSpan
                 }
                 break;
             }
+            
+            case ActiveBlock.ToolUse { Id: { } Id, Name: { } Name }:
+            {
+                string InputJson = ToolJsonBuffer.ToString();
+                AssistantBlocks.Add(new Block.ToolUse(Id, Name, InputJson));
+                ToolJsonBuffer.Clear();
+               
+                break;
+            }
         }
         
         CurrentBlock = null;
@@ -190,6 +212,17 @@ public sealed class ApiStreamSpan
         {
             AssistantBlocks = AssistantBlocks.ToList(),
         };
+        
+        // 도구 실행 요청이 있는지 체크
+        List<Block.ToolUse> ToolCalls = AssistantBlocks.OfType<Block.ToolUse>().ToList();
+    
+        // 도구 사용 
+        if (ToolCalls.Count > 0 && FinalStopReason is StopReason.ToolUse)
+            return new Result.ExecuteTools(CompleteSpan, ToolCalls);
+    
+        // 서버에 문제가 있었으므로 다시 실행
+        if (FinalStopReason is StopReason.PauseTurn)
+            return new Result.Continue(CompleteSpan);
         
         return new Result.EndSpan(CompleteSpan);
     }

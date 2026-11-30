@@ -4,25 +4,42 @@ using UnrealAgent.Backend.Agent;
 using UnrealAgent.Backend.Auth;
 using UnrealAgent.Backend.Conversation;
 using UnrealAgent.Backend.Core;
-using Block = UnrealAgent.Backend.Core.Block;
 using UnrealAgent.Backend.Prompt;
+using UnrealAgent.Backend.Tool;
+using UnrealAgent.Backend.Tool.Tools;
+using Block = UnrealAgent.Backend.Core.Block;
 
-ServiceCollection Services = new ServiceCollection(); // 반드시 필요
+var Services = new ServiceCollection(); // 반드시 필요
+
+// ── Auth 모듈 ──
 Services.AddSingleton<AuthConfig>(); // AuthConfig 유일성을 보장 (AddSingleton 싱글톤으로 등록해서)
 Services.AddHttpClient("OAuth", C => C.Timeout = TimeSpan.FromSeconds(30));
+
+// ── Agent 모듈 (에이전트 루프 + 세션) ──
 Services.AddSingleton<AgentSession>();
+
+// ── Runtime 모듈 ──
 Services.AddSingleton<PromptBuilder>();
+
+// ── Tool 모듈 ──
+Services.AddSingleton<ToolRegistry>();
+Services.AddSingleton<ToolExecutor>();
+
 // 싱글톤으로 생성해두면, 생성자에서 쉽게 사용 가능 // AuthConfig a = new(new test()) 해줄필요없음
 // 등록하면 항상 빌드를 해야함
 
 // 여기서 빌드 과정에서 생성자에서 뭐가 필요한지 실행시켜주는 곳임
-ServiceProvider Provider = Services.BuildServiceProvider();
+var Provider = Services.BuildServiceProvider();
 
-// 여기 메인에서 AuthConfig 사용하고싶으면 아래와 같이
-AuthConfig Auth = Provider.GetRequiredService<AuthConfig>();
-
-AgentSession AgentSession = Provider.GetRequiredService<AgentSession>();
+var Auth = Provider.GetRequiredService<AuthConfig>();
+var AgentSession = Provider.GetRequiredService<AgentSession>();
 var PromptBuilder = Provider.GetRequiredService<PromptBuilder>();
+Provider.GetRequiredService<ToolRegistry>().DiscoverTools(typeof(WebSearch).Assembly);
+var ToolExecutor = Provider.GetRequiredService<ToolExecutor>();
+// ToolRegistry를 가져와서 DiscoverTools를 한번 순회를 해줘야 등록이 된다.
+// WebSearch, 백엔드 안에 있는 모든 프로젝트 안에있는 것들을 가져오는게 Assembly임
+// 백엔드의 모든 클래스를 다 순회하면서 등록하게 됌
+// 시작할 때 딱 한번만 함
 
 Auth.Load();
 
@@ -56,33 +73,64 @@ while (true)
     // 대화 히스토리에 사용자 입력 추가
     MessageSpan CurrentMessageSpan = AgentSession.Conversation.AddMessageSpan(Input);
 
-    // API 요청 파라미터 구성
-    MessageCreateParams Parameters = PromptBuilder.Build(AgentSession);
+    // 에이전트 루프: 도구 실행이 필요하면 API를 반복 호출
+    bool bContinue = true;
+    while (bContinue)
+    {
+        // API 요청 파라미터 구성
+        MessageCreateParams Parameters = PromptBuilder.Build(AgentSession);
 
-    
-    ApiStreamSpan Span = new ApiStreamSpan();
-    
-    await foreach (RawMessageStreamEvent Event in Auth.Client!.Messages.CreateStreaming(Parameters))
-    {
-        switch (Span.Process(Event))
-        {
-            case ChatEvent.Thinking Think:
-                Console.Write(Think.Content);
-                break;
+        ApiStreamSpan ApiStreamSpan = new ApiStreamSpan();
         
-            case ChatEvent.Text Txt:
-                Console.Write(Txt.Content);
-                break;
-        }
-    }
-    
-    // 완료된 응답을 대화 히스토리에 저장
-    switch (ApiStreamSpan.Complete())
-    {
-        case ApiStreamSpan.Result.EndSpan { CompletedSpan: { } AssistantSpan }:
+        await foreach (RawMessageStreamEvent Event in Auth.Client!.Messages.CreateStreaming(Parameters))
         {
-            CurrentMessageSpan.AssistantSpans.Add(AssistantSpan);
-            break;
+            switch (ApiStreamSpan.Process(Event))
+            {
+                //case ChatEvent.Thinking Think:
+                //    Console.Write(Think.Content);
+                //    break;
+            
+                case ChatEvent.Text Txt:
+                    Console.Write(Txt.Content);
+                    break;
+            }
+        }
+        
+        switch (ApiStreamSpan.Complete())
+        {
+            case ApiStreamSpan.Result.EndSpan { CompletedSpan: { } AssistantSpan }:
+            {
+                CurrentMessageSpan.AssistantSpans.Add(AssistantSpan);
+                bContinue = false;
+                
+                break;
+            }
+
+            case ApiStreamSpan.Result.ExecuteTools { CompletedSpan: { } AssistantSpan, ToolCalls: { } ToolCalls }:
+            {
+                CurrentMessageSpan.AssistantSpans.Add(AssistantSpan);
+
+                // 도구 실행
+                foreach (Block.ToolUse ToolCall in ToolCalls)
+                {
+                    await foreach (ChatEvent Evt in ToolExecutor.ExecuteAsync(ToolCall, AssistantSpan, AgentSession))
+                    {
+                        if (Evt is ChatEvent.ToolStart Tool)
+                            Console.WriteLine($"\n-- {Tool.Name} : {Tool.Input} 도구 사용 --");
+                    }
+                }
+
+                // 도구 결과를 포함하여 다음 API 호출로 이어감
+                break;
+            }
+
+            case ApiStreamSpan.Result.Continue { CompletedSpan: { } AssistantSpan }:
+            {
+                CurrentMessageSpan.AssistantSpans.Add(AssistantSpan);
+                
+                // 잘린 응답을 이어서 생성
+                break;
+            }
         }
     }
     
